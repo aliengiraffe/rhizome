@@ -96,7 +96,7 @@ not followed.
 
 | OS | Native facility | Startup / recovery | Diagnostics |
 | --- | --- | --- | --- |
-| macOS | User LaunchAgent, `com.rhizome.observer` | Login to the GUI user session; launchd restarts failures after throttling. `stop` unloads, `start` loads again. Requires a GUI login domain. | `service status`, runtime logs, `launchctl print gui/$(id -u)/com.rhizome.observer` |
+| macOS | User LaunchAgent, `com.rhizome.observer` | Login to the GUI user session; launchd restarts failures after throttling. `stop` unloads the job and returns only after launchd has removed it (bounded at 30 s, then an error), so a following `start` loads it again instead of reaching a job that is still exiting. `uninstall` waits the same way. Requires a GUI login domain. | `service status`, runtime logs, `launchctl print gui/$(id -u)/com.rhizome.observer` |
 | Linux | `systemd --user`, `rhizome-observer.service` | User-manager startup, restart on failure after five seconds. No automatic linger configuration; an administrator can configure linger if operation after logout is needed. | `service status`, `journalctl --user -u rhizome-observer` |
 | Windows | Task Scheduler, `Rhizome Observer <user SID>`, current user's interactive token, least privilege | User logon; runs independently of the installing shell while the user is logged in. IgnoreNew prevents overlapping task instances; retries failures up to three times at one-minute intervals. No SYSTEM service or stored password. | `service status`, Task Scheduler, runtime logs |
 

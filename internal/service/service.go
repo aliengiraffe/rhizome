@@ -300,8 +300,7 @@ func (m *manager) manage(ctx context.Context, action string, c Config) error {
 		}
 	}
 	if m.platform == "darwin" && (action == "start" || action == "install") {
-		target := fmt.Sprintf("gui/%d/com.rhizome.observer", os.Getuid())
-		err := m.probeLoaded(ctx, target)
+		err := m.probeLoaded(ctx, launchdTarget())
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
@@ -312,7 +311,7 @@ func (m *manager) manage(ctx context.Context, action string, c Config) error {
 		}
 	}
 	if action == "stop" && m.platform == "darwin" {
-		err := m.probeLoaded(ctx, fmt.Sprintf("gui/%d/com.rhizome.observer", os.Getuid()))
+		err := m.probeLoaded(ctx, launchdTarget())
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
@@ -330,13 +329,21 @@ func (m *manager) manage(ctx context.Context, action string, c Config) error {
 	}
 	for _, cmd := range m.commands(action) {
 		if action == "uninstall" && m.platform == "darwin" {
-			probe := exec.CommandContext(ctx, "launchctl", "print", fmt.Sprintf("gui/%d/com.rhizome.observer", os.Getuid()))
-			if probe.Run() != nil {
+			err := m.probeLoaded(ctx, launchdTarget())
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			if err != nil {
 				continue
 			}
 		}
 		if err := m.run(ctx, cmd.name, cmd.args...); err != nil {
 			return err
+		}
+		if m.platform == "darwin" && (action == "stop" || action == "uninstall") {
+			if err := m.waitUnloaded(ctx, launchdTarget()); err != nil {
+				return fmt.Errorf("launchd accepted the unload but the observer job is still loaded: %w", err)
+			}
 		}
 	}
 	if action == "install" || action == "start" {
@@ -408,6 +415,47 @@ func (m *manager) probeLoaded(ctx context.Context, target string) error {
 		return ctx.Err()
 	}
 	return err
+}
+
+// unloadTimeout bounds the wait for launchd to remove a booted-out job. launchd
+// sends SIGKILL after its own exit timeout, so removal normally takes seconds.
+const unloadTimeout = 30 * time.Second
+
+// launchdTarget is the observer's service target in this user's GUI domain.
+func launchdTarget() string {
+	return fmt.Sprintf("gui/%d/com.rhizome.observer", os.Getuid())
+}
+
+// waitUnloaded blocks until launchd no longer knows the job. bootout returns
+// as soon as the job is signalled, while launchd keeps it loaded until the
+// process has exited; a start in that window would kickstart a job that is
+// about to be removed and mistake the predecessor's lock for a running observer.
+func (m *manager) waitUnloaded(ctx context.Context, target string) error {
+	timeout := m.waitTimeout
+	if timeout == 0 {
+		timeout = unloadTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		err := m.probeLoaded(ctx, target)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		if err != nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
 }
 
 func (m *manager) restart(ctx context.Context, c Config) error {
