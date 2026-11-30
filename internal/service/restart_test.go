@@ -241,3 +241,115 @@ func TestStartLaunchdRecovery(t *testing.T) {
 		})
 	}
 }
+
+// TestLaunchdUnloadWait covers the window in which launchd still reports a
+// booted-out job as loaded: stop and uninstall must not return inside it,
+// because a following start would kickstart a job that is being removed.
+func TestLaunchdUnloadWait(t *testing.T) {
+	for _, action := range []string{"stop", "uninstall"} {
+		for _, scenario := range []string{"delayed", "immediate", "timeout", "cancel", "not loaded"} {
+			t.Run(action+"/"+scenario, func(t *testing.T) {
+				dir := t.TempDir()
+				c := Config{Observer: channel.ObserverOptions{Runtime: dir}}
+				m := manager{platform: "darwin", definition: filepath.Join(dir, "definition"), waitTimeout: 5 * time.Second}
+				if scenario == "timeout" {
+					m.waitTimeout = 150 * time.Millisecond
+				}
+				if err := m.writeDefinition(m.render(c)); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				loaded := scenario != "not loaded"
+				// remaining is the number of probes that still see the job after bootout.
+				remaining, probesAfter := 0, 0
+				var commands []string
+				var lock *os.File
+				defer func() {
+					if lock != nil {
+						lock.Close()
+					}
+				}()
+				m.probe = func(ctx context.Context, _ string, _ ...string) error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if len(commands) > 0 && loaded {
+						probesAfter++
+						switch scenario {
+						case "timeout":
+						case "cancel":
+							cancel()
+						default:
+							if remaining == 0 {
+								loaded = false
+							}
+							remaining--
+						}
+					}
+					if loaded {
+						return nil
+					}
+					return errors.New("unloaded")
+				}
+				m.run = func(_ context.Context, name string, args ...string) error {
+					commands = append(commands, args[0])
+					switch args[0] {
+					case "bootout":
+						if scenario == "delayed" {
+							remaining = 3
+						}
+					case "bootstrap":
+						loaded = true
+						var err error
+						lock, err = localstate.Lock(filepath.Join(dir, "observer.lock"), false)
+						return err
+					}
+					return nil
+				}
+				err := m.manage(ctx, action, c)
+				switch scenario {
+				case "timeout":
+					if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "still loaded") {
+						t.Fatalf("got %v", err)
+					}
+				case "cancel":
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("got %v", err)
+					}
+				default:
+					if err != nil {
+						t.Fatal(err)
+					}
+					if loaded {
+						t.Fatal("returned while launchd still had the job")
+					}
+				}
+				wantCommands := []string{"bootout"}
+				if scenario == "not loaded" {
+					wantCommands = nil
+				}
+				if !reflect.DeepEqual(commands, wantCommands) {
+					t.Fatalf("commands %v; want %v", commands, wantCommands)
+				}
+				if scenario == "delayed" && probesAfter != 4 {
+					t.Fatalf("probes after bootout = %d; want 4", probesAfter)
+				}
+				_, statErr := os.Stat(m.definition)
+				if removed := os.IsNotExist(statErr); removed != (action == "uninstall" && err == nil) {
+					t.Fatalf("definition removed = %v after %s (err %v)", removed, action, err)
+				}
+				if action != "stop" || err != nil {
+					return
+				}
+				// The issue #116 sequence: a start after stop must load the job again.
+				if err := m.manage(ctx, "start", c); err != nil {
+					t.Fatal(err)
+				}
+				if got := commands[len(commands)-1]; got != "bootstrap" {
+					t.Fatalf("start ran %q; want bootstrap", got)
+				}
+			})
+		}
+	}
+}

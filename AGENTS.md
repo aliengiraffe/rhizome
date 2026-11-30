@@ -160,7 +160,12 @@ for resolver-backed validation without disk writes. Filter network fields by the
 selected mode. Bare terminal `service` manages lifecycle (confirm stop/uninstall),
 `service restart` is explicit and noninteractive: require an installed definition
 and matching runtime, stop and confirm lock release before start, then confirm
-the replacement lock with bounded cancellable waits. Preserve the pinned definition;
+the replacement lock with bounded cancellable waits. On macOS `launchctl bootout`
+returns while launchd still lists a job whose process is exiting, so `stop` and
+`uninstall` wait (bounded, cancellable) until the loaded-job probe fails
+(`waitUnloaded`). `start` cannot detect that window itself (`launchctl print`
+output is not API), so keep every unload path waiting.
+Preserve the pinned definition;
 never restart MCP or invoke updates. `service status --tui` is read-only, and
 `peers list --tui` browses paired hosts
 with exact host IDs. Plain peers stays JSON; explicit service commands, help/list,
